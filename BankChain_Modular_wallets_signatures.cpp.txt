@@ -1,0 +1,109 @@
+// wallets_signatures.cpp - Wallets & Toy RSA Digital Signatures
+// Owner: Fahad Amir
+
+#include "bankchain.h"
+
+unsigned long long modPow(unsigned long long base, unsigned long long exp, unsigned long long mod) {
+    unsigned long long result = 1;
+    base = base % mod;
+    while (exp > 0) {
+        if (exp % 2 == 1) {
+            result = (result * base) % mod;
+        }
+        base = (base * base) % mod;
+        exp = exp / 2;
+    }
+    return result;
+}
+
+string makeAddress(unsigned long long n, unsigned long long e) {
+    string keyText = to_string(n) + ":" + to_string(e);
+    return "BNK" + generateSeal(keyText, teamSeed).substr(0, 10);
+}
+
+void generateKeys(UserAccount& u) {
+    const unsigned long long primes[20] = {
+        1009, 1013, 1019, 1021, 1031, 1033, 1039, 1049, 1051, 1061,
+        1063, 1069, 1087, 1091, 1093, 1097, 1103, 1109, 1117, 1123
+    };
+    int a = rand() % 20;
+    int b = rand() % 20;
+    while (b == a) {
+        b = rand() % 20;
+    }
+    unsigned long long p = primes[a];
+    unsigned long long q = primes[b];
+
+    u.n = p * q;
+    unsigned long long phi = (p - 1) * (q - 1);
+    u.e = 65537;
+
+    u.d = 0;
+    for (unsigned long long cand = 1; cand < phi; cand++) {
+        if ((u.e * cand) % phi == 1) {
+            u.d = cand;
+            break;
+        }
+    }
+    u.address = makeAddress(u.n, u.e);
+}
+
+string txData(const Transaction& t) {
+    return to_string(t.id) + "|" + t.sender + "|" + t.receiver + "|" +
+        to_string(t.amount) + "|" + to_string(t.fee) + "|" + to_string(t.timestamp);
+}
+
+string txHash(const Transaction& t) {
+    return generateSeal(txData(t), teamSeed);
+}
+
+static unsigned long long messageNumber(const string& hashText, unsigned long long n) {
+    return strtoull(hashText.c_str(), NULL, 10) % n;
+}
+
+void signTransaction(Transaction& t, const UserAccount& u) {
+    unsigned long long m = messageNumber(txHash(t), u.n);
+    unsigned long long sig = modPow(m, u.d, u.n);
+    t.signature = to_string(sig);
+}
+
+bool verifySignature(const Transaction& t, const UserAccount& u) {
+    unsigned long long sig = strtoull(t.signature.c_str(), NULL, 10);
+    if (u.n == 0 || sig >= u.n) return false;
+    unsigned long long m = messageNumber(txHash(t), u.n);
+    return modPow(sig, u.e, u.n) == m;
+}
+
+void createUser() {
+    if (userCount >= maxUsers) {
+        cout << "User limit reached (" << maxUsers << ")." << endl;
+        return;
+    }
+
+    UserAccount u;
+    u.username = readText("Username: ");
+    if (findUser(u.username) != -1) {
+        cout << "Error: this username already exists." << endl;
+        return;
+    }
+
+    string pin = readPin("Choose a 4-digit PIN: ");
+
+    do {
+        generateKeys(u);
+    } while (findUserByAddress(u.address) != -1);
+
+    u.pinSeal = generateSeal(pin, teamSeed);   // the PIN itself is never stored
+    u.startBalance = startBalanceDefault;
+    u.balance = startBalanceDefault;
+    u.dailyLimit = (int)defaultDailyLimit;
+
+    users[userCount] = u;
+    userCount++;
+
+    cout << "\nWallet created!" << endl;
+    cout << "  Owner      : " << u.username << endl;
+    cout << "  Address    : " << u.address << endl;
+    cout << "  Public key : (e=" << u.e << ", n=" << u.n << ")" << endl;
+    cout << "  Balance    : " << u.balance << endl;
+}
