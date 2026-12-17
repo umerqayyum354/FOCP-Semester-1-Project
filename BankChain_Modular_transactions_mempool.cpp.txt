@@ -1,0 +1,108 @@
+// transactions_mempool.cpp - Transactions & Fee-Ordered Mempool
+// Owner: Fahad Amir
+
+#include "bankchain.h"
+
+bool queueTransaction(int s, int r, long long amount, long long fee, string& reason) {
+    if (s < 0 || r < 0) {
+        reason = "unknown wallet";
+        return false;
+    }
+    if (s == r) {
+        reason = "cannot send money to yourself";
+        return false;
+    }
+    if (amount <= 0) {
+        reason = "amount must be positive";
+        return false;
+    }
+    if (fee < 0) {
+        reason = "fee cannot be negative";
+        return false;
+    }
+    if (mempoolCount >= maxMempool) {
+        reason = "mempool is full";
+        return false;
+    }
+
+    Transaction t;
+    t.id = nextTxId;
+    t.sender = users[s].address;
+    t.receiver = users[r].address;
+    t.amount = amount;
+    t.fee = fee;
+    t.timestamp = time(0);
+    t.status = statusPending;
+
+    string why;
+    int code = ruleEngine(users[s], t, chain.length, why);
+    if (code == ruleFail) {
+        reason = why;
+        return false;
+    }
+
+    nextTxId++;
+    signTransaction(t, users[s]);
+    mempool[mempoolCount] = t;
+    mempoolCount++;
+    return true;
+}
+
+void sendMoney() {
+    if (userCount < 2) {
+        cout << "You need at least 2 users first." << endl;
+        return;
+    }
+    showUsers();
+    int s = readInt("Sender number: ", 1, userCount) - 1;
+    int r = readInt("Receiver number: ", 1, userCount) - 1;
+
+    if (s == r) {
+        cout << "Rejected: cannot send money to yourself." << endl;
+        recordRejection("Self-transfer attempt by " + users[s].username);
+        return;
+    }
+    if (users[s].blocked == 1) {
+        cout << "Rejected: wallet of " << users[s].username << " is BLOCKED (too many wrong PINs)." << endl;
+        recordRejection("Wallet of " + users[s].username + " is blocked");
+        return;
+    }
+
+    long long amount = readAmount("Amount: ");
+    long long fee = readInt("Fee (higher fee = mined first): ", 0, 1000000);
+
+    // Rule 3: PIN check
+    string enteredPin = readPin("Enter PIN of sender: ");
+    if (generateSeal(enteredPin, teamSeed) != users[s].pinSeal) {
+        users[s].failedPins++;
+        cout << "Wrong PIN! (" << users[s].failedPins << "/" << maxPinTries << ")" << endl;
+        if (users[s].failedPins >= maxPinTries) {
+            users[s].blocked = 1;
+            cout << "Wallet of " << users[s].username << " is now BLOCKED." << endl;
+        }
+        recordRejection("Wrong PIN for wallet of " + users[s].username);
+        return;
+    }
+    users[s].failedPins = 0;
+
+    string reason;
+    if (queueTransaction(s, r, amount, fee, reason)) {
+        cout << "Transaction signed and added to the mempool (id " << nextTxId - 1 << ")." << endl;
+    }
+    else {
+        cout << "Rejected: " << reason << endl;
+        recordRejection(users[s].username + " -> " + users[r].username + ": " + reason);
+    }
+}
+
+void sortMempoolByFee() {
+    for (int i = 0; i < mempoolCount - 1; i++) {
+        for (int j = 0; j < mempoolCount - 1 - i; j++) {
+            if (mempool[j].fee < mempool[j + 1].fee) {
+                Transaction temp = mempool[j];
+                mempool[j] = mempool[j + 1];
+                mempool[j + 1] = temp;
+            }
+        }
+    }
+}
