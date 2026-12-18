@@ -1,0 +1,198 @@
+// ui_explorer.cpp - Safe Input, Menu & Chain Explorer
+// Owner: Fahad Amir
+
+#include "bankchain.h"
+
+string readLineSafe() {
+    string line;
+    if (!getline(cin, line)) {
+        cout << "\nInput closed. Exiting program." << endl;
+        freeChain();
+        exit(0);
+    }
+    if (!line.empty() && line[line.length() - 1] == '\r') {
+        line.erase(line.length() - 1);
+    }
+    return line;
+}
+
+bool isAllDigits(const string& s) {
+    if (s.empty()) return false;
+    for (int i = 0; i < (int)s.length(); i++) {
+        if (s[i] < '0' || s[i] > '9') return false;
+    }
+    return true;
+}
+
+string readText(string prompt) {
+    while (true) {
+        cout << prompt;
+        string line = readLineSafe();
+        if (!line.empty()) return line;
+        cout << "  This cannot be empty." << endl;
+    }
+}
+
+int readInt(string prompt, int low, int high) {
+    while (true) {
+        cout << prompt;
+        string line = readLineSafe();
+        if (!isAllDigits(line) || line.length() > 9) {
+            cout << "  Please enter a whole number." << endl;
+            continue;
+        }
+        int value = atoi(line.c_str());
+        if (value < low || value > high) {
+            cout << "  Please enter a number from " << low << " to " << high << "." << endl;
+            continue;
+        }
+        return value;
+    }
+}
+
+long long readAmount(string prompt) {
+    while (true) {
+        cout << prompt;
+        string line = readLineSafe();
+        if (!isAllDigits(line) || line.length() > 15) {
+            cout << "  Please enter a positive whole number." << endl;
+            continue;
+        }
+        long long value = atoll(line.c_str());
+        if (value <= 0) {
+            cout << "  Amount must be greater than 0." << endl;
+            continue;
+        }
+        return value;
+    }
+}
+
+string readPin(string prompt) {
+    while (true) {
+        cout << prompt;
+        string line = readLineSafe();
+        if (line.length() != 4 || !isAllDigits(line)) {
+            cout << "  The PIN must be exactly 4 digits." << endl;
+            continue;
+        }
+        return line;
+    }
+}
+
+void printMenu() {
+    cout << "\n==========================================" << endl;
+    cout << "   BankChain  -  NUST Bank" << endl;
+    cout << "==========================================" << endl;
+    cout << "1. Create User (wallet + keys)" << endl;
+    cout << "2. Send Money (sign + mempool)" << endl;
+    cout << "3. Mine a Block" << endl;
+    cout << "4. Verify the Whole Chain" << endl;
+    cout << "5. Chain Explorer" << endl;
+    cout << "6. Tamper Demo" << endl;
+    cout << "7. Save to File" << endl;
+    cout << "8. Load from File" << endl;
+    cout << "0. Exit (shows session summary)" << endl;
+}
+
+static string nameOf(string address) {
+    if (address == "SYSTEM") return "SYSTEM";
+    int i = findUserByAddress(address);
+    if (i < 0) return address;
+    return users[i].username;
+}
+
+static string statusText(int status) {
+    if (status == statusPending) return "pending";
+    if (status == statusConfirmed) return "confirmed";
+    return "rejected";
+}
+
+static void printTx(const Transaction& t) {
+    cout << "  Tx " << t.id << ": " << nameOf(t.sender) << " -> " << nameOf(t.receiver)
+        << " | amount " << t.amount << " | fee " << t.fee << " | " << statusText(t.status) << endl;
+}
+
+void showUsers() {
+    cout << "\nUsers:" << endl;
+    for (int i = 0; i < userCount; i++) {
+        cout << "  " << i + 1 << ". " << users[i].username << " | " << users[i].address
+            << "  (balance " << users[i].balance << ")";
+        if (users[i].blocked == 1) cout << " | BLOCKED";
+        cout << endl;
+    }
+    if (userCount == 0) cout << "  (no users yet)" << endl;
+}
+
+void showChain() {
+    cout << "\nIdx | Tx | Hash             | Previous hash" << endl;
+    Block* cur = chain.genesis;
+    while (cur != nullptr) {
+        cout << " " << cur->blockIndex << "  | " << cur->txCount << "  | " << cur->hash << " | " << cur->previousHash << endl;
+        cur = cur->next;
+    }
+}
+
+static void showBlockDetails() {
+    int number = readInt("Block number (0 to " + to_string(chain.length - 1) + "): ", 0, chain.length - 1);
+    Block* b = getBlock(number);
+    cout << "\n--- Block " << b->blockIndex << " ---" << endl;
+    cout << "Timestamp   : " << b->timestamp << endl;
+    cout << "Prev hash   : " << b->previousHash << endl;
+    cout << "Merkle root : " << b->merkleRoot << endl;
+    cout << "Nonce       : " << b->nonce << endl;
+    cout << "Difficulty  : " << b->difficulty << endl;
+    cout << "Hash        : " << b->hash << endl;
+    if (b->data != "") cout << "Data        : " << b->data << endl;
+    cout << "Transactions: " << b->txCount << endl;
+    for (int j = 0; j < b->txCount && j < maxBlockTx; j++) {
+        printTx(b->txs[j]);
+    }
+}
+
+static void showHistory() {
+    if (userCount == 0) {
+        cout << "No wallets yet." << endl;
+        return;
+    }
+    showUsers();
+    int w = readInt("User number: ", 1, userCount) - 1;
+    string address = users[w].address;
+    cout << "\nHistory of " << users[w].username << ":" << endl;
+    int found = 0;
+    Block* cur = chain.genesis;
+    while (cur != nullptr) {
+        for (int j = 0; j < cur->txCount && j < maxBlockTx; j++) {
+            if (cur->txs[j].sender == address || cur->txs[j].receiver == address) {
+                cout << "  [block " << cur->blockIndex << "]";
+                printTx(cur->txs[j]);
+                found++;
+            }
+        }
+        cur = cur->next;
+    }
+    for (int i = 0; i < mempoolCount; i++) {
+        if (mempool[i].sender == address || mempool[i].receiver == address) {
+            cout << "  [mempool]";
+            printTx(mempool[i]);
+            found++;
+        }
+    }
+    if (found == 0) cout << "  (no transactions)" << endl;
+}
+
+void explorerMenu() {
+    while (true) {
+        cout << "\n--- Chain Explorer ---" << endl;
+        cout << "1. List all blocks" << endl;
+        cout << "2. Block details" << endl;
+        cout << "3. Wallet balances" << endl;
+        cout << "4. Transaction history of a wallet" << endl;
+        cout << "0. Back" << endl;
+        int c = readInt("Choose: ", 0, 4);
+        if (c == 0) return;
+        if (c == 1) showChain();
+        if (c == 2) showBlockDetails();
+        if (c == 3) showUsers();
+        if (c == 4) showHistory();
+    }
+}
