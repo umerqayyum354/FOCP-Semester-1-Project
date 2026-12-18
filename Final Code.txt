@@ -1,0 +1,1416 @@
+// BankChain - CS 110 Semester Project (Merged Final Version)
+// Team NUST Bank: Umer Qayyum, Fahad Amir, Ali Waris
+// Built on BankChain Ali Added.cpp base + all missing modules from New.txt
+// Includes the 4 tamper-challenge verification patches.
+
+#include <iostream>
+#include <fstream>
+#include <string>
+#include <cmath>
+#include <cstdlib>
+#include <ctime>
+using namespace std;
+
+// ============================================================
+// 1. CONSTANTS AND SETTINGS
+// ============================================================
+
+// Team seed = sum of the three roll numbers (594228 + 588800 + 597705) :
+const int teamSeed = 1780733;
+
+// Limits and settings :
+const int maxUsers = 20;
+const int maxBlockTx = 6;                  // slot 0 of every block is the coinbase
+const int maxMempool = 50;
+const int maxRejectLog = 50;
+
+const int defaultDifficulty = 4;           // block hash must start with 4 zeros
+const long long miningReward = 50;
+const long long startBalanceDefault = 50000;
+
+// Smart banking rules (Rule Twist) :
+const long long defaultDailyLimit = 20000; // Rule 1: max spent per "day"
+const long long minimumBalance = 1000;     // Rule 2: balance can never drop below this
+const int maxPinTries = 3;                 // Rule 3: 3 wrong PINs block the wallet
+const int cooldownBlocks = 2;              // Rule 4: wait 2 blocks between withdrawals
+const int dayLengthBlocks = 5;             // one "day" = 5 blocks
+
+// Transaction status :
+const int statusPending = 0;
+const int statusConfirmed = 1;
+const int statusRejected = 2;
+
+// Rule engine return codes :
+const int ruleOk = 0;
+const int ruleWait = 1;                    // cooldown - transaction stays pending
+const int ruleFail = 2;                    // invalid - transaction is rejected
+
+// Save/Load status codes :
+const int loadOk = 0;
+const int loadNoFile = 1;
+const int loadCorrupt = 2;
+
+// Genesis block identity :
+const string genesisData = "NUST Bank | Umer Qayyum, Fahad Amir, Ali Waris | Every coin leaves a fingerprint.";
+const long long genesisTimestamp = 1765929600;
+const string saveFileName = "bankchain_save.txt";
+
+// ============================================================
+// 2. STRUCTURES
+// ============================================================
+
+struct Transaction {
+    int id = 0;
+    string sender = "";          // address of sender ("SYSTEM" for coinbase)
+    string receiver = "";        // address of receiver
+    long long amount = 0;
+    long long fee = 0;
+    long long timestamp = 0;
+    string signature = "";
+    int status = statusPending;
+};
+
+struct UserAccount {
+    string username = "";
+    string address = "";
+    unsigned long long n = 0;    // public key part 1 (modulus)
+    unsigned long long e = 0;    // public key part 2 (exponent)
+    unsigned long long d = 0;    // PRIVATE key
+    long long startBalance = 0;  // balance when the wallet was created
+    long long balance = 0;       // current balance
+    int dailyLimit = 0;          // Rule 1: daily withdrawal limit
+    string pinSeal = "";         // PIN is stored only as a hash (Rule 3)
+    int failedPins = 0;
+    int blocked = 0;             // 1 = blocked after 3 wrong PINs
+    int lastWithdraw = -1000;    // block index of last withdrawal (Rule 4)
+    int dailyDay = -1;           // which "day" dailySpent belongs to (Rule 1)
+    long long dailySpent = 0;
+};
+
+struct Block {
+    int blockIndex = 0;
+    long long timestamp = 0;
+    string previousHash = "";
+    string merkleRoot = "";
+    long long nonce = 0;
+    int difficulty = 0;
+    Transaction txs[maxBlockTx];
+    int txCount = 0;
+    string hash = "";
+    string data = "";            // only used by the genesis block
+    Block* next = nullptr;       // pointer to the next block
+};
+
+struct Blockchain {
+    Block* genesis = nullptr;
+    Block* latest = nullptr;
+    int length = 0;
+    int difficulty = defaultDifficulty;
+    long long reward = miningReward;
+};
+
+struct Stats {
+    int blocksMined = 0;
+    int totalTransactions = 0;
+    long long totalAttempts = 0;
+    double totalMiningSeconds = 0;
+    long long totalFees = 0;
+    int rejectedCount = 0;
+    int rejectLogCount = 0;
+    string rejectLog[maxRejectLog];
+};
+
+// ============================================================
+// 3. GLOBAL DATA
+// ============================================================
+
+UserAccount users[maxUsers];
+int userCount = 0;
+Transaction mempool[maxMempool];
+int mempoolCount = 0;
+Blockchain chain;
+Stats stats;
+int nextTxId = 1;
+
+// ============================================================
+// 4. FUNCTION PROTOTYPES
+// ============================================================
+
+// Hashing & Cryptography :
+string generateSeal(string text, int seed);
+unsigned long long modPow(unsigned long long base, unsigned long long exp, unsigned long long mod);
+string makeAddress(unsigned long long n, unsigned long long e);
+void generateKeys(UserAccount& u);
+string txData(const Transaction& t);
+string txHash(const Transaction& t);
+void signTransaction(Transaction& t, const UserAccount& u);
+bool verifySignature(const Transaction& t, const UserAccount& u);
+string computeMerkleRoot(const Block& b);
+string blockHash(const Block& b);
+bool meetsDifficulty(const string& hash, int difficulty);
+
+// Chain Basics :
+void initChain();
+void freeChain();
+void resetAll();
+int findUserByAddress(string address);
+int findUser(string username);
+Block* getBlock(int index);
+void recordRejection(string reason);
+
+// Rule Engine :
+int ruleEngine(const UserAccount& u, const Transaction& t, int blockIndex, string& reason);
+void applyTransaction(UserAccount& sender, UserAccount& receiver, const Transaction& t, int blockIndex);
+
+// Safe Input :
+string readLineSafe();
+bool isAllDigits(const string& s);
+string readText(string prompt);
+int readInt(string prompt, int low, int high);
+long long readAmount(string prompt);
+string readPin(string prompt);
+
+// Wallets, Transactions & Mempool :
+void createUser();
+bool queueTransaction(int s, int r, long long amount, long long fee, string& reason);
+void sendMoney();
+void sortMempoolByFee();
+void mineBlock(int minerIndex);
+
+// Verification & Tamper Demo :
+bool verifyChain();
+void tamperDemo();
+
+// File Persistence :
+bool saveAll();
+int loadAll();
+
+// UI, Explorer & Stats :
+void printMenu();
+void showUsers();
+void showChain();
+void explorerMenu();
+void showStats();
+
+// ============================================================
+// 5. MAIN
+// ============================================================
+
+int main() {
+    srand((unsigned)time(0));
+    initChain();
+    cout << "BankChain started. Genesis block hash: " << chain.genesis->hash << endl;
+
+    int choice;
+    do {
+        printMenu();
+        choice = readInt("Enter your choice: ", 0, 8);
+
+        switch (choice) {
+        case 1:
+            createUser();
+            break;
+        case 2:
+            sendMoney();
+            break;
+        case 3:
+            if (userCount == 0) {
+                cout << "Create a wallet first: the miner needs a wallet to receive the reward." << endl;
+            } else {
+                showUsers();
+                int miner = readInt("Which user is the miner? ", 1, userCount) - 1;
+                mineBlock(miner);
+            }
+            break;
+        case 4:
+            verifyChain();
+            break;
+        case 5:
+            explorerMenu();
+            break;
+        case 6:
+            tamperDemo();
+            break;
+        case 7:
+            saveAll();
+            break;
+        case 8: {
+            int result = loadAll();
+            if (result == loadNoFile) {
+                cout << "No save file found (" << saveFileName << ")." << endl;
+            } else if (result == loadCorrupt) {
+                cout << "The save file is damaged or incomplete. Starting with an empty chain." << endl;
+                resetAll();
+            } else {
+                cout << "File loaded: " << userCount << " wallets, " << chain.length << " blocks." << endl;
+                cout << "Verifying the loaded chain..." << endl;
+                verifyChain();
+            }
+            break;
+        }
+        case 0:
+            cout << "Exiting program.\n";
+            break;
+        }
+    } while (choice != 0);
+
+    showStats();
+    freeChain();
+    cout << "All memory freed. Goodbye!" << endl;
+    return 0;
+}
+
+// ============================================================
+// 6. HASH FUNCTION (seeded with our roll numbers)
+// ============================================================
+
+string generateSeal(string text, int seed) {
+    unsigned long long seal = seed;
+    seal *= seal;
+
+    unsigned long long multiplier = (4597582101316761ULL ^ seal) | 1;
+
+    for (int i = 0; i < (int)text.length(); i++) {
+        seal = seal ^ static_cast<unsigned char>(text[i]);
+        seal = seal * multiplier;
+    }
+
+    seal ^= seal >> 33;
+    seal = seal % 10000000000000000ULL;
+
+    string finalSeal = to_string(seal);
+
+    // Padding the zeros to fix the range of 16 digits :
+    while (finalSeal.length() < 16) {
+        finalSeal = '0' + finalSeal;
+    }
+
+    return finalSeal;
+}
+
+// ============================================================
+// 7. CHAIN BASICS
+// ============================================================
+
+void initChain() {
+    Block* g = new Block;
+    g->blockIndex = 0;
+    g->timestamp = genesisTimestamp;
+    g->previousHash = "0";
+    g->data = genesisData;
+    g->nonce = 0;
+    g->difficulty = 0;
+    g->txCount = 0;
+    g->merkleRoot = computeMerkleRoot(*g);
+    g->hash = blockHash(*g);
+    g->next = nullptr;
+
+    chain.genesis = g;
+    chain.latest = g;
+    chain.length = 1;
+    chain.difficulty = defaultDifficulty;
+    chain.reward = miningReward;
+}
+
+void freeChain() {
+    Block* cur = chain.genesis;
+    while (cur != nullptr) {
+        Block* nextBlock = cur->next;
+        delete cur;
+        cur = nextBlock;
+    }
+    chain.genesis = nullptr;
+    chain.latest = nullptr;
+    chain.length = 0;
+}
+
+void resetAll() {
+    freeChain();
+    userCount = 0;
+    mempoolCount = 0;
+    nextTxId = 1;
+    stats = Stats();
+    initChain();
+}
+
+int findUserByAddress(string address) {
+    for (int i = 0; i < userCount; i++) {
+        if (users[i].address == address) return i;
+    }
+    return -1;
+}
+
+int findUser(string username) {
+    for (int i = 0; i < userCount; i++) {
+        if (users[i].username == username) return i;
+    }
+    return -1;
+}
+
+Block* getBlock(int index) {
+    Block* cur = chain.genesis;
+    while (cur != nullptr) {
+        if (cur->blockIndex == index) return cur;
+        cur = cur->next;
+    }
+    return nullptr;
+}
+
+void recordRejection(string reason) {
+    stats.rejectedCount++;
+    if (stats.rejectLogCount < maxRejectLog) {
+        stats.rejectLog[stats.rejectLogCount] = reason;
+        stats.rejectLogCount++;
+    }
+}
+
+// ============================================================
+// 8. CRYPTOGRAPHY: keys, signatures, Merkle root, block hash
+// ============================================================
+
+unsigned long long modPow(unsigned long long base, unsigned long long exp, unsigned long long mod) {
+    unsigned long long result = 1;
+    base = base % mod;
+    while (exp > 0) {
+        if (exp % 2 == 1) {
+            result = (result * base) % mod;
+        }
+        base = (base * base) % mod;
+        exp = exp / 2;
+    }
+    return result;
+}
+
+string makeAddress(unsigned long long n, unsigned long long e) {
+    string keyText = to_string(n) + ":" + to_string(e);
+    return "BNK" + generateSeal(keyText, teamSeed).substr(0, 10);
+}
+
+void generateKeys(UserAccount& u) {
+    const unsigned long long primes[20] = {
+        1009, 1013, 1019, 1021, 1031, 1033, 1039, 1049, 1051, 1061,
+        1063, 1069, 1087, 1091, 1093, 1097, 1103, 1109, 1117, 1123
+    };
+    int a = rand() % 20;
+    int b = rand() % 20;
+    while (b == a) {
+        b = rand() % 20;
+    }
+    unsigned long long p = primes[a];
+    unsigned long long q = primes[b];
+
+    u.n = p * q;
+    unsigned long long phi = (p - 1) * (q - 1);
+    u.e = 65537;
+
+    u.d = 0;
+    for (unsigned long long cand = 1; cand < phi; cand++) {
+        if ((u.e * cand) % phi == 1) {
+            u.d = cand;
+            break;
+        }
+    }
+    u.address = makeAddress(u.n, u.e);
+}
+
+string txData(const Transaction& t) {
+    return to_string(t.id) + "|" + t.sender + "|" + t.receiver + "|" +
+           to_string(t.amount) + "|" + to_string(t.fee) + "|" + to_string(t.timestamp);
+}
+
+string txHash(const Transaction& t) {
+    return generateSeal(txData(t), teamSeed);
+}
+
+static unsigned long long messageNumber(const string& hashText, unsigned long long n) {
+    return strtoull(hashText.c_str(), NULL, 10) % n;
+}
+
+void signTransaction(Transaction& t, const UserAccount& u) {
+    unsigned long long m = messageNumber(txHash(t), u.n);
+    unsigned long long sig = modPow(m, u.d, u.n);
+    t.signature = to_string(sig);
+}
+
+bool verifySignature(const Transaction& t, const UserAccount& u) {
+    unsigned long long sig = strtoull(t.signature.c_str(), NULL, 10);
+    if (u.n == 0 || sig >= u.n) return false;
+    unsigned long long m = messageNumber(txHash(t), u.n);
+    return modPow(sig, u.e, u.n) == m;
+}
+
+string computeMerkleRoot(const Block& b) {
+    if (b.txCount <= 0) {
+        return generateSeal("EMPTY", teamSeed);
+    }
+    string level[maxBlockTx + 1];
+    int count = b.txCount;
+    for (int i = 0; i < count; i++) {
+        level[i] = txHash(b.txs[i]);
+    }
+    while (count > 1) {
+        if (count % 2 == 1) {
+            level[count] = level[count - 1];   // duplicate last hash for odd count
+            count++;
+        }
+        int newCount = 0;
+        for (int i = 0; i < count; i += 2) {
+            level[newCount] = generateSeal(level[i] + level[i + 1], teamSeed);
+            newCount++;
+        }
+        count = newCount;
+    }
+    return level[0];
+}
+
+string blockHash(const Block& b) {
+    string text = to_string(b.blockIndex) + "|" + to_string(b.timestamp) + "|" + b.previousHash + "|" +
+                  b.merkleRoot + "|" + to_string(b.nonce) + "|" + to_string(b.difficulty) + "|" +
+                  to_string(b.txCount) + "|" + b.data;
+    return generateSeal(text, teamSeed);
+}
+
+bool meetsDifficulty(const string& hash, int difficulty) {
+    if ((int)hash.length() < difficulty) return false;
+    for (int i = 0; i < difficulty; i++) {
+        if (hash[i] != '0') return false;
+    }
+    return true;
+}
+
+// ============================================================
+// 9. RULE ENGINE (smart banking rules)
+// ============================================================
+
+int ruleEngine(const UserAccount& u, const Transaction& t, int blockIndex, string& reason) {
+    int today = blockIndex / dayLengthBlocks;
+    long long spentToday = 0;
+    if (u.dailyDay == today) {
+        spentToday = u.dailySpent;
+    }
+
+    if (u.balance < t.amount + t.fee) {
+        reason = "insufficient balance";
+        return ruleFail;
+    }
+    // Rule 2: minimum balance
+    if (u.balance - t.amount - t.fee < minimumBalance) {
+        reason = "minimum balance rule (balance would drop below " + to_string(minimumBalance) + ")";
+        return ruleFail;
+    }
+    // Rule 1: daily withdrawal limit
+    if (spentToday + t.amount > u.dailyLimit) {
+        reason = "daily withdrawal limit of " + to_string(u.dailyLimit) + " exceeded";
+        return ruleFail;
+    }
+    // Rule 4: cooldown between withdrawals
+    if (blockIndex - u.lastWithdraw < cooldownBlocks) {
+        reason = "cooldown rule (wait " + to_string(cooldownBlocks) + " blocks between withdrawals)";
+        return ruleWait;
+    }
+    return ruleOk;
+}
+
+void applyTransaction(UserAccount& sender, UserAccount& receiver, const Transaction& t, int blockIndex) {
+    int today = blockIndex / dayLengthBlocks;
+    if (sender.dailyDay != today) {
+        sender.dailyDay = today;
+        sender.dailySpent = 0;
+    }
+    sender.balance = sender.balance - t.amount - t.fee;
+    receiver.balance = receiver.balance + t.amount;
+    sender.dailySpent = sender.dailySpent + t.amount;
+    sender.lastWithdraw = blockIndex;
+}
+
+// ============================================================
+// 10. SAFE INPUT FUNCTIONS
+// ============================================================
+
+string readLineSafe() {
+    string line;
+    if (!getline(cin, line)) {
+        cout << "\nInput closed. Exiting program." << endl;
+        freeChain();
+        exit(0);
+    }
+    if (!line.empty() && line[line.length() - 1] == '\r') {
+        line.erase(line.length() - 1);
+    }
+    return line;
+}
+
+bool isAllDigits(const string& s) {
+    if (s.empty()) return false;
+    for (int i = 0; i < (int)s.length(); i++) {
+        if (s[i] < '0' || s[i] > '9') return false;
+    }
+    return true;
+}
+
+string readText(string prompt) {
+    while (true) {
+        cout << prompt;
+        string line = readLineSafe();
+        if (!line.empty()) return line;
+        cout << "  This cannot be empty." << endl;
+    }
+}
+
+int readInt(string prompt, int low, int high) {
+    while (true) {
+        cout << prompt;
+        string line = readLineSafe();
+        if (!isAllDigits(line) || line.length() > 9) {
+            cout << "  Please enter a whole number." << endl;
+            continue;
+        }
+        int value = atoi(line.c_str());
+        if (value < low || value > high) {
+            cout << "  Please enter a number from " << low << " to " << high << "." << endl;
+            continue;
+        }
+        return value;
+    }
+}
+
+long long readAmount(string prompt) {
+    while (true) {
+        cout << prompt;
+        string line = readLineSafe();
+        if (!isAllDigits(line) || line.length() > 15) {
+            cout << "  Please enter a positive whole number." << endl;
+            continue;
+        }
+        long long value = atoll(line.c_str());
+        if (value <= 0) {
+            cout << "  Amount must be greater than 0." << endl;
+            continue;
+        }
+        return value;
+    }
+}
+
+string readPin(string prompt) {
+    while (true) {
+        cout << prompt;
+        string line = readLineSafe();
+        if (line.length() != 4 || !isAllDigits(line)) {
+            cout << "  The PIN must be exactly 4 digits." << endl;
+            continue;
+        }
+        return line;
+    }
+}
+
+// ============================================================
+// 11. WALLETS, TRANSACTIONS & MEMPOOL
+// ============================================================
+
+void createUser() {
+    if (userCount >= maxUsers) {
+        cout << "User limit reached (" << maxUsers << ")." << endl;
+        return;
+    }
+
+    UserAccount u;
+    u.username = readText("Username: ");
+    if (findUser(u.username) != -1) {
+        cout << "Error: this username already exists." << endl;
+        return;
+    }
+
+    string pin = readPin("Choose a 4-digit PIN: ");
+
+    do {
+        generateKeys(u);
+    } while (findUserByAddress(u.address) != -1);
+
+    u.pinSeal = generateSeal(pin, teamSeed);   // the PIN itself is never stored
+    u.startBalance = startBalanceDefault;
+    u.balance = startBalanceDefault;
+    u.dailyLimit = (int)defaultDailyLimit;
+
+    users[userCount] = u;
+    userCount++;
+
+    cout << "\nWallet created!" << endl;
+    cout << "  Owner      : " << u.username << endl;
+    cout << "  Address    : " << u.address << endl;
+    cout << "  Public key : (e=" << u.e << ", n=" << u.n << ")" << endl;
+    cout << "  Balance    : " << u.balance << endl;
+}
+
+bool queueTransaction(int s, int r, long long amount, long long fee, string& reason) {
+    if (s < 0 || r < 0) {
+        reason = "unknown wallet";
+        return false;
+    }
+    if (s == r) {
+        reason = "cannot send money to yourself";
+        return false;
+    }
+    if (amount <= 0) {
+        reason = "amount must be positive";
+        return false;
+    }
+    if (fee < 0) {
+        reason = "fee cannot be negative";
+        return false;
+    }
+    if (mempoolCount >= maxMempool) {
+        reason = "mempool is full";
+        return false;
+    }
+
+    Transaction t;
+    t.id = nextTxId;
+    t.sender = users[s].address;
+    t.receiver = users[r].address;
+    t.amount = amount;
+    t.fee = fee;
+    t.timestamp = time(0);
+    t.status = statusPending;
+
+    string why;
+    int code = ruleEngine(users[s], t, chain.length, why);
+    if (code == ruleFail) {
+        reason = why;
+        return false;
+    }
+
+    nextTxId++;
+    signTransaction(t, users[s]);
+    mempool[mempoolCount] = t;
+    mempoolCount++;
+    return true;
+}
+
+void sendMoney() {
+    if (userCount < 2) {
+        cout << "You need at least 2 users first." << endl;
+        return;
+    }
+    showUsers();
+    int s = readInt("Sender number: ", 1, userCount) - 1;
+    int r = readInt("Receiver number: ", 1, userCount) - 1;
+
+    if (s == r) {
+        cout << "Rejected: cannot send money to yourself." << endl;
+        recordRejection("Self-transfer attempt by " + users[s].username);
+        return;
+    }
+    if (users[s].blocked == 1) {
+        cout << "Rejected: wallet of " << users[s].username << " is BLOCKED (too many wrong PINs)." << endl;
+        recordRejection("Wallet of " + users[s].username + " is blocked");
+        return;
+    }
+
+    long long amount = readAmount("Amount: ");
+    long long fee = readInt("Fee (higher fee = mined first): ", 0, 1000000);
+
+    // Rule 3: PIN check
+    string enteredPin = readPin("Enter PIN of sender: ");
+    if (generateSeal(enteredPin, teamSeed) != users[s].pinSeal) {
+        users[s].failedPins++;
+        cout << "Wrong PIN! (" << users[s].failedPins << "/" << maxPinTries << ")" << endl;
+        if (users[s].failedPins >= maxPinTries) {
+            users[s].blocked = 1;
+            cout << "Wallet of " << users[s].username << " is now BLOCKED." << endl;
+        }
+        recordRejection("Wrong PIN for wallet of " + users[s].username);
+        return;
+    }
+    users[s].failedPins = 0;
+
+    string reason;
+    if (queueTransaction(s, r, amount, fee, reason)) {
+        cout << "Transaction signed and added to the mempool (id " << nextTxId - 1 << ")." << endl;
+    } else {
+        cout << "Rejected: " << reason << endl;
+        recordRejection(users[s].username + " -> " + users[r].username + ": " + reason);
+    }
+}
+
+void sortMempoolByFee() {
+    for (int i = 0; i < mempoolCount - 1; i++) {
+        for (int j = 0; j < mempoolCount - 1 - i; j++) {
+            if (mempool[j].fee < mempool[j + 1].fee) {
+                Transaction temp = mempool[j];
+                mempool[j] = mempool[j + 1];
+                mempool[j + 1] = temp;
+            }
+        }
+    }
+}
+
+void mineBlock(int minerIndex) {
+    Block* b = new Block;
+    b->blockIndex = chain.length;
+    b->timestamp = time(0);
+    b->previousHash = chain.latest->hash;
+    b->difficulty = chain.difficulty;
+    b->nonce = 0;
+    b->next = nullptr;
+    b->txCount = 1;                          // slot 0 is reserved for coinbase
+
+    sortMempoolByFee();
+
+    Transaction leftover[maxMempool];
+    int leftoverCount = 0;
+    long long totalFees = 0;
+
+    for (int i = 0; i < mempoolCount; i++) {
+        Transaction t = mempool[i];
+
+        if (b->txCount >= maxBlockTx) {
+            leftover[leftoverCount] = t;
+            leftoverCount++;
+            continue;
+        }
+        int s = findUserByAddress(t.sender);
+        int r = findUserByAddress(t.receiver);
+        if (s < 0 || r < 0) {
+            cout << "  Tx " << t.id << " rejected: wallet not found" << endl;
+            recordRejection("Tx " + to_string(t.id) + ": wallet not found");
+            continue;
+        }
+
+        // TAMPER FIX #1: verify digital signature before confirming a pending mempool tx
+        if (!verifySignature(t, users[s])) {
+            cout << "  Tx " << t.id << " rejected: invalid digital signature (possible mempool tampering)" << endl;
+            recordRejection("Tx " + to_string(t.id) + ": invalid digital signature");
+            continue;
+        }
+
+        string reason;
+        int code = ruleEngine(users[s], t, b->blockIndex, reason);
+        if (code == ruleOk) {
+            applyTransaction(users[s], users[r], t, b->blockIndex);
+            t.status = statusConfirmed;
+            b->txs[b->txCount] = t;
+            b->txCount++;
+            totalFees += t.fee;
+        } else if (code == ruleWait) {
+            cout << "  Tx " << t.id << " stays pending: " << reason << endl;
+            leftover[leftoverCount] = t;
+            leftoverCount++;
+        } else {
+            cout << "  Tx " << t.id << " rejected: " << reason << endl;
+            recordRejection("Tx " + to_string(t.id) + ": " + reason);
+        }
+    }
+    for (int i = 0; i < leftoverCount; i++) {
+        mempool[i] = leftover[i];
+    }
+    mempoolCount = leftoverCount;
+
+    // Coinbase transaction: block reward + all fees go to the miner
+    Transaction cb;
+    cb.id = nextTxId++;
+    cb.sender = "SYSTEM";
+    cb.receiver = users[minerIndex].address;
+    cb.amount = chain.reward + totalFees;
+    cb.fee = 0;
+    cb.timestamp = b->timestamp;
+    cb.signature = "COINBASE";
+    cb.status = statusConfirmed;
+    b->txs[0] = cb;
+    users[minerIndex].balance += cb.amount;
+
+    b->merkleRoot = computeMerkleRoot(*b);
+
+    cout << "Mining block " << b->blockIndex << " (difficulty " << b->difficulty << ")..." << endl;
+    clock_t startTime = clock();
+    long long attempts = 0;
+    while (true) {
+        b->hash = blockHash(*b);
+        attempts++;
+        if (meetsDifficulty(b->hash, b->difficulty)) break;
+        b->nonce++;
+    }
+    double seconds = (double)(clock() - startTime) / CLOCKS_PER_SEC;
+
+    chain.latest->next = b;
+    chain.latest = b;
+    chain.length++;
+
+    stats.blocksMined++;
+    stats.totalTransactions += b->txCount - 1;
+    stats.totalAttempts += attempts;
+    stats.totalMiningSeconds += seconds;
+    stats.totalFees += totalFees;
+
+    cout << "Block " << b->blockIndex << " mined by " << users[minerIndex].username << endl;
+    cout << "  Transactions : " << b->txCount - 1 << " (+ coinbase of " << cb.amount << ")" << endl;
+    cout << "  Nonce        : " << b->nonce << endl;
+    cout << "  Attempts     : " << attempts << endl;
+    cout << "  Time taken   : " << seconds << " seconds" << endl;
+    cout << "  Block hash   : " << b->hash << endl;
+}
+
+// ============================================================
+// 12. VERIFICATION AND TAMPER DEMO (with all 4 tamper fixes)
+// ============================================================
+
+static bool failAt(int blockIndex, string reason) {
+    cout << "\n*** VERIFICATION FAILED ***" << endl;
+    if (blockIndex >= 0) {
+        cout << "  Block  : " << blockIndex << endl;
+    } else {
+        cout << "  Block  : (not inside a block)" << endl;
+    }
+    cout << "  Reason : " << reason << endl;
+    return false;
+}
+
+static bool verifyInside(int* seenIds) {
+    int seenCount = 0;
+
+    // TAMPER FIX #3 & #4: validate wallet starting balance, address/key match, and security fields
+    for (int i = 0; i < userCount; i++) {
+        if (users[i].startBalance != startBalanceDefault) {
+            return failAt(-1, "wallet '" + users[i].username + "' start_balance was altered (" +
+                              to_string(users[i].startBalance) + " != " + to_string(startBalanceDefault) + ")");
+        }
+        if (makeAddress(users[i].n, users[i].e) != users[i].address) {
+            return failAt(-1, "wallet '" + users[i].username + "' public key does not match its address");
+        }
+        if (users[i].pinSeal.length() != 16 || !isAllDigits(users[i].pinSeal)) {
+            return failAt(-1, "wallet '" + users[i].username + "' has an invalid pin_hash format");
+        }
+        if (users[i].failedPins < 0 || users[i].failedPins > maxPinTries) {
+            return failAt(-1, "wallet '" + users[i].username + "' has an out-of-range failed_pins value");
+        }
+        if (users[i].blocked != 0 && users[i].blocked != 1) {
+            return failAt(-1, "wallet '" + users[i].username + "' has an invalid blocked flag");
+        }
+    }
+
+    UserAccount temp[maxUsers];
+    for (int i = 0; i < userCount; i++) {
+        temp[i] = users[i];
+        temp[i].balance = users[i].startBalance;
+        temp[i].lastWithdraw = -1000;
+        temp[i].dailyDay = -1;
+        temp[i].dailySpent = 0;
+    }
+
+    if (chain.genesis == nullptr) {
+        return failAt(-1, "the chain has no genesis block");
+    }
+
+    Block* cur = chain.genesis;
+    Block* prev = nullptr;
+    int position = 0;
+
+    while (cur != nullptr) {
+        // (a) recompute hash
+        string again = blockHash(*cur);
+        if (again != cur->hash) {
+            return failAt(position, "stored hash " + cur->hash + " differs from recomputed hash " + again +
+                                    " (block contents were changed)");
+        }
+
+        // (b) previous-hash link
+        if (prev == nullptr) {
+            if (cur->previousHash != "0") {
+                return failAt(position, "genesis block must have previous hash 0");
+            }
+        } else if (cur->previousHash != prev->hash) {
+            return failAt(position, "previous-hash link broken: block stores " + cur->previousHash +
+                                    " but block " + to_string(position - 1) + " has hash " + prev->hash);
+        }
+
+        // (c) proof-of-work
+        if (prev != nullptr) {
+            if (cur->difficulty != defaultDifficulty) {
+                return failAt(position, "block difficulty is " + to_string(cur->difficulty) +
+                                        " but chain difficulty is " + to_string(defaultDifficulty));
+            }
+            if (!meetsDifficulty(cur->hash, cur->difficulty)) {
+                return failAt(position, "proof-of-work condition not satisfied");
+            }
+        }
+
+        // (d) Merkle root
+        if (cur->txCount < 0 || cur->txCount > maxBlockTx || (prev == nullptr && cur->txCount != 0) ||
+            (prev != nullptr && cur->txCount < 1)) {
+            return failAt(position, "invalid transaction count " + to_string(cur->txCount));
+        }
+        string root = computeMerkleRoot(*cur);
+        if (root != cur->merkleRoot) {
+            return failAt(position, "Merkle root does not match the transactions");
+        }
+
+        if (prev != nullptr) {
+            // (e) signatures, coinbase, and confirmed status
+            Transaction& cb = cur->txs[0];
+            if (cb.sender != "SYSTEM" || cb.signature != "COINBASE") {
+                return failAt(position, "first transaction must be the coinbase from SYSTEM");
+            }
+            // TAMPER FIX #2: every tx in a confirmed block must have status == statusConfirmed
+            if (cb.status != statusConfirmed) {
+                return failAt(position, "coinbase transaction status is not confirmed");
+            }
+            for (int j = 1; j < cur->txCount; j++) {
+                Transaction& t = cur->txs[j];
+                if (t.status != statusConfirmed) {
+                    return failAt(position, "transaction " + to_string(t.id) + " status in block is not confirmed");
+                }
+                int s = findUserByAddress(t.sender);
+                int r = findUserByAddress(t.receiver);
+                if (s < 0) return failAt(position, "transaction " + to_string(t.id) + ": sender wallet does not exist");
+                if (r < 0) return failAt(position, "transaction " + to_string(t.id) + ": receiver wallet does not exist");
+                if (!verifySignature(t, users[s])) {
+                    return failAt(position, "transaction " + to_string(t.id) + ": invalid digital signature");
+                }
+            }
+
+            // (f) double-spend, balances and smart rules
+            long long feeSum = 0;
+            for (int j = 0; j < cur->txCount; j++) {
+                Transaction& t = cur->txs[j];
+                for (int k = 0; k < seenCount; k++) {
+                    if (seenIds[k] == t.id) {
+                        return failAt(position, "transaction id " + to_string(t.id) + " appears twice (double-spend)");
+                    }
+                }
+                seenIds[seenCount++] = t.id;
+            }
+            for (int j = 1; j < cur->txCount; j++) {
+                Transaction& t = cur->txs[j];
+                int s = findUserByAddress(t.sender);
+                int r = findUserByAddress(t.receiver);
+                if (s == r) return failAt(position, "transaction " + to_string(t.id) + ": self-transfer");
+                if (t.amount <= 0 || t.fee < 0) {
+                    return failAt(position, "transaction " + to_string(t.id) + ": invalid amount or fee");
+                }
+                string why;
+                if (ruleEngine(temp[s], t, position, why) != ruleOk) {
+                    return failAt(position, "transaction " + to_string(t.id) + " breaks a rule: " + why);
+                }
+                applyTransaction(temp[s], temp[r], t, position);
+                if (temp[s].balance < 0) {
+                    return failAt(position, "transaction " + to_string(t.id) + " makes a balance negative");
+                }
+                feeSum += t.fee;
+            }
+            if (cb.amount != chain.reward + feeSum) {
+                return failAt(position, "coinbase amount mismatch");
+            }
+            int m = findUserByAddress(cb.receiver);
+            if (m < 0) return failAt(position, "coinbase receiver wallet does not exist");
+            temp[m].balance += cb.amount;
+        }
+
+        prev = cur;
+        cur = cur->next;
+        position++;
+    }
+
+    for (int i = 0; i < userCount; i++) {
+        if (temp[i].balance != users[i].balance) {
+            return failAt(-1, "wallet '" + users[i].username + "' stores balance " + to_string(users[i].balance) +
+                              " but the chain says " + to_string(temp[i].balance));
+        }
+    }
+
+    return true;
+}
+
+bool verifyChain() {
+    int capacity = chain.length * maxBlockTx + 1;
+    int* seenIds = new int[capacity];
+    bool ok = verifyInside(seenIds);
+    delete[] seenIds;
+    if (ok) {
+        cout << "\nChain is VALID: " << chain.length << " blocks, " << userCount
+             << " wallets, all hashes, links, proofs, Merkle roots, signatures and rules are correct." << endl;
+    }
+    return ok;
+}
+
+void tamperDemo() {
+    if (chain.length < 2) {
+        cout << "Mine at least one block first." << endl;
+        return;
+    }
+    cout << "\nTamper demo - choose the attack:" << endl;
+    cout << "  1. Change the amount of a transaction" << endl;
+    cout << "  2. Change the timestamp of a block" << endl;
+    int attack = readInt("Attack: ", 1, 2);
+    int blockNo = readInt("Block number to attack (1 to " + to_string(chain.length - 1) + "): ", 1, chain.length - 1);
+    Block* b = getBlock(blockNo);
+
+    if (attack == 1 && b->txCount < 2) {
+        cout << "That block has no normal transaction (only the coinbase). Pick another block or attack 2." << endl;
+        return;
+    }
+
+    long long oldAmount = b->txs[1].amount;
+    long long oldTimestamp = b->timestamp;
+
+    if (attack == 1) {
+        b->txs[1].amount += 500;
+        cout << "Attack: amount of transaction " << b->txs[1].id << " changed from " << oldAmount
+             << " to " << b->txs[1].amount << endl;
+    } else {
+        b->timestamp += 1;
+        cout << "Attack: timestamp of block " << blockNo << " changed by 1 second" << endl;
+    }
+
+    cout << "\nRunning the verifier on the damaged chain..." << endl;
+    if (!verifyChain()) {
+        cout << "\n>>> TAMPERING DETECTED <<<" << endl;
+    } else {
+        cout << "\n>>> The attack was NOT detected! <<<" << endl;
+    }
+
+    b->txs[1].amount = oldAmount;
+    b->timestamp = oldTimestamp;
+    cout << "\nBlock repaired. Verifying again:" << endl;
+    verifyChain();
+}
+
+// ============================================================
+// 13. SAVE AND LOAD (File Handling)
+// ============================================================
+
+static void put(ofstream& f, string label, string value) {
+    f << label << ": " << value << "\n";
+}
+
+static void putTx(ofstream& f, const Transaction& t) {
+    f << "[tx]\n";
+    put(f, "id", to_string(t.id));
+    put(f, "sender", t.sender);
+    put(f, "receiver", t.receiver);
+    put(f, "amount", to_string(t.amount));
+    put(f, "fee", to_string(t.fee));
+    put(f, "timestamp", to_string(t.timestamp));
+    put(f, "signature", t.signature);
+    put(f, "status", to_string(t.status));
+}
+
+bool saveAll() {
+    ofstream f(saveFileName.c_str());
+    if (!f) {
+        cout << "Could not open " << saveFileName << " for writing." << endl;
+        return false;
+    }
+    f << "BANKCHAIN SAVE FILE v1\n";
+    put(f, "next_tx_id", to_string(nextTxId));
+
+    put(f, "wallet_count", to_string(userCount));
+    for (int i = 0; i < userCount; i++) {
+        UserAccount& u = users[i];
+        f << "[wallet]\n";
+        put(f, "owner", u.username);
+        put(f, "address", u.address);
+        put(f, "public_n", to_string(u.n));
+        put(f, "public_e", to_string(u.e));
+        put(f, "private_d", to_string(u.d));
+        put(f, "start_balance", to_string(u.startBalance));
+        put(f, "balance", to_string(u.balance));
+        put(f, "daily_limit", to_string(u.dailyLimit));
+        put(f, "pin_hash", u.pinSeal);
+        put(f, "failed_pins", to_string(u.failedPins));
+        put(f, "blocked", to_string(u.blocked));
+        put(f, "last_withdraw_block", to_string(u.lastWithdraw));
+        put(f, "daily_day", to_string(u.dailyDay));
+        put(f, "daily_spent", to_string(u.dailySpent));
+    }
+
+    Block* cur = chain.genesis;
+    while (cur != nullptr) {
+        f << "[block]\n";
+        put(f, "index", to_string(cur->blockIndex));
+        put(f, "timestamp", to_string(cur->timestamp));
+        put(f, "prev_hash", cur->previousHash);
+        put(f, "merkle_root", cur->merkleRoot);
+        put(f, "nonce", to_string(cur->nonce));
+        put(f, "difficulty", to_string(cur->difficulty));
+        put(f, "tx_count", to_string(cur->txCount));
+        put(f, "hash", cur->hash);
+        put(f, "data", cur->data);
+        for (int j = 0; j < cur->txCount && j < maxBlockTx; j++) {
+            putTx(f, cur->txs[j]);
+        }
+        f << "[end_block]\n";
+        cur = cur->next;
+    }
+    f << "[end_chain]\n";
+
+    put(f, "mempool_count", to_string(mempoolCount));
+    for (int i = 0; i < mempoolCount; i++) {
+        putTx(f, mempool[i]);
+    }
+    f << "[end_file]\n";
+    f.close();
+
+    cout << "Saved to " << saveFileName << " (" << userCount << " wallets, " << chain.length
+         << " blocks, " << mempoolCount << " pending transactions)." << endl;
+    return true;
+}
+
+static string getLine(ifstream& f) {
+    string line;
+    getline(f, line);
+    if (!line.empty() && line[line.length() - 1] == '\r') {
+        line.erase(line.length() - 1);
+    }
+    return line;
+}
+
+static string get(ifstream& f) {
+    string line = getLine(f);
+    size_t pos = line.find(": ");
+    if (pos == string::npos) return "";
+    return line.substr(pos + 2);
+}
+
+static void readTx(ifstream& f, Transaction& t) {
+    t.id = atoi(get(f).c_str());
+    t.sender = get(f);
+    t.receiver = get(f);
+    t.amount = atoll(get(f).c_str());
+    t.fee = atoll(get(f).c_str());
+    t.timestamp = atoll(get(f).c_str());
+    t.signature = get(f);
+    t.status = atoi(get(f).c_str());
+}
+
+int loadAll() {
+    ifstream f(saveFileName.c_str());
+    if (!f) return loadNoFile;
+
+    freeChain();
+    userCount = 0;
+    mempoolCount = 0;
+
+    if (getLine(f) != "BANKCHAIN SAVE FILE v1") return loadCorrupt;
+    nextTxId = atoi(get(f).c_str());
+
+    int wc = atoi(get(f).c_str());
+    if (wc < 0 || wc > maxUsers) return loadCorrupt;
+    for (int i = 0; i < wc; i++) {
+        if (getLine(f) != "[wallet]") return loadCorrupt;
+        UserAccount& u = users[i];
+        u = UserAccount();
+        u.username = get(f);
+        u.address = get(f);
+        u.n = strtoull(get(f).c_str(), NULL, 10);
+        u.e = strtoull(get(f).c_str(), NULL, 10);
+        u.d = strtoull(get(f).c_str(), NULL, 10);
+        u.startBalance = atoll(get(f).c_str());
+        u.balance = atoll(get(f).c_str());
+        u.dailyLimit = atoi(get(f).c_str());
+        u.pinSeal = get(f);
+        u.failedPins = atoi(get(f).c_str());
+        u.blocked = atoi(get(f).c_str());
+        u.lastWithdraw = atoi(get(f).c_str());
+        u.dailyDay = atoi(get(f).c_str());
+        u.dailySpent = atoll(get(f).c_str());
+        userCount++;
+    }
+
+    Block* last = nullptr;
+    while (true) {
+        string marker = getLine(f);
+        if (!f) return loadCorrupt;
+        if (marker == "[end_chain]") break;
+        if (marker != "[block]") return loadCorrupt;
+
+        Block* b = new Block;
+        b->blockIndex = atoi(get(f).c_str());
+        b->timestamp = atoll(get(f).c_str());
+        b->previousHash = get(f);
+        b->merkleRoot = get(f);
+        b->nonce = atoll(get(f).c_str());
+        b->difficulty = atoi(get(f).c_str());
+        b->txCount = atoi(get(f).c_str());
+        b->hash = get(f);
+        b->data = get(f);
+
+        int actual = 0;
+        while (true) {
+            string m = getLine(f);
+            if (!f) { delete b; return loadCorrupt; }
+            if (m == "[end_block]") break;
+            if (m != "[tx]") { delete b; return loadCorrupt; }
+            Transaction t;
+            readTx(f, t);
+            if (actual < maxBlockTx) b->txs[actual] = t;
+            actual++;
+        }
+
+        if (last == nullptr) chain.genesis = b;
+        else last->next = b;
+        last = b;
+        chain.latest = b;
+        chain.length++;
+    }
+    if (chain.length == 0) return loadCorrupt;
+    chain.difficulty = defaultDifficulty;
+    chain.reward = miningReward;
+
+    int mc = atoi(get(f).c_str());
+    if (mc < 0 || mc > maxMempool) return loadCorrupt;
+    for (int i = 0; i < mc; i++) {
+        if (getLine(f) != "[tx]") return loadCorrupt;
+        readTx(f, mempool[i]);
+        mempoolCount++;
+    }
+
+    if (getLine(f) != "[end_file]") return loadCorrupt;
+    return loadOk;
+}
+
+// ============================================================
+// 14. MENUS, CHAIN EXPLORER & STATISTICS
+// ============================================================
+
+void printMenu() {
+    cout << "\n==========================================" << endl;
+    cout << "   BankChain  -  NUST Bank" << endl;
+    cout << "==========================================" << endl;
+    cout << "1. Create User (wallet + keys)" << endl;
+    cout << "2. Send Money (sign + mempool)" << endl;
+    cout << "3. Mine a Block" << endl;
+    cout << "4. Verify the Whole Chain" << endl;
+    cout << "5. Chain Explorer" << endl;
+    cout << "6. Tamper Demo" << endl;
+    cout << "7. Save to File" << endl;
+    cout << "8. Load from File" << endl;
+    cout << "0. Exit (shows session summary)" << endl;
+}
+
+static string nameOf(string address) {
+    if (address == "SYSTEM") return "SYSTEM";
+    int i = findUserByAddress(address);
+    if (i < 0) return address;
+    return users[i].username;
+}
+
+static string statusText(int status) {
+    if (status == statusPending) return "pending";
+    if (status == statusConfirmed) return "confirmed";
+    return "rejected";
+}
+
+static void printTx(const Transaction& t) {
+    cout << "  Tx " << t.id << ": " << nameOf(t.sender) << " -> " << nameOf(t.receiver)
+         << " | amount " << t.amount << " | fee " << t.fee << " | " << statusText(t.status) << endl;
+}
+
+void showUsers() {
+    cout << "\nUsers:" << endl;
+    for (int i = 0; i < userCount; i++) {
+        cout << "  " << i + 1 << ". " << users[i].username << " | " << users[i].address
+             << "  (balance " << users[i].balance << ")";
+        if (users[i].blocked == 1) cout << " | BLOCKED";
+        cout << endl;
+    }
+    if (userCount == 0) cout << "  (no users yet)" << endl;
+}
+
+void showChain() {
+    cout << "\nIdx | Tx | Hash             | Previous hash" << endl;
+    Block* cur = chain.genesis;
+    while (cur != nullptr) {
+        cout << " " << cur->blockIndex << "  | " << cur->txCount << "  | " << cur->hash << " | " << cur->previousHash << endl;
+        cur = cur->next;
+    }
+}
+
+static void showBlockDetails() {
+    int number = readInt("Block number (0 to " + to_string(chain.length - 1) + "): ", 0, chain.length - 1);
+    Block* b = getBlock(number);
+    cout << "\n--- Block " << b->blockIndex << " ---" << endl;
+    cout << "Timestamp   : " << b->timestamp << endl;
+    cout << "Prev hash   : " << b->previousHash << endl;
+    cout << "Merkle root : " << b->merkleRoot << endl;
+    cout << "Nonce       : " << b->nonce << endl;
+    cout << "Difficulty  : " << b->difficulty << endl;
+    cout << "Hash        : " << b->hash << endl;
+    if (b->data != "") cout << "Data        : " << b->data << endl;
+    cout << "Transactions: " << b->txCount << endl;
+    for (int j = 0; j < b->txCount && j < maxBlockTx; j++) {
+        printTx(b->txs[j]);
+    }
+}
+
+static void showHistory() {
+    if (userCount == 0) {
+        cout << "No wallets yet." << endl;
+        return;
+    }
+    showUsers();
+    int w = readInt("User number: ", 1, userCount) - 1;
+    string address = users[w].address;
+    cout << "\nHistory of " << users[w].username << ":" << endl;
+    int found = 0;
+    Block* cur = chain.genesis;
+    while (cur != nullptr) {
+        for (int j = 0; j < cur->txCount && j < maxBlockTx; j++) {
+            if (cur->txs[j].sender == address || cur->txs[j].receiver == address) {
+                cout << "  [block " << cur->blockIndex << "]";
+                printTx(cur->txs[j]);
+                found++;
+            }
+        }
+        cur = cur->next;
+    }
+    for (int i = 0; i < mempoolCount; i++) {
+        if (mempool[i].sender == address || mempool[i].receiver == address) {
+            cout << "  [mempool]";
+            printTx(mempool[i]);
+            found++;
+        }
+    }
+    if (found == 0) cout << "  (no transactions)" << endl;
+}
+
+void explorerMenu() {
+    while (true) {
+        cout << "\n--- Chain Explorer ---" << endl;
+        cout << "1. List all blocks" << endl;
+        cout << "2. Block details" << endl;
+        cout << "3. Wallet balances" << endl;
+        cout << "4. Transaction history of a wallet" << endl;
+        cout << "0. Back" << endl;
+        int c = readInt("Choose: ", 0, 4);
+        if (c == 0) return;
+        if (c == 1) showChain();
+        if (c == 2) showBlockDetails();
+        if (c == 3) showUsers();
+        if (c == 4) showHistory();
+    }
+}
+
+void showStats() {
+    cout << "\n=========== SESSION SUMMARY ===========" << endl;
+    cout << "Blocks mined          : " << stats.blocksMined << endl;
+    cout << "Total transactions    : " << stats.totalTransactions << endl;
+    cout << "Total hash attempts   : " << stats.totalAttempts << endl;
+    if (stats.blocksMined > 0) {
+        cout << "Average mining time   : " << stats.totalMiningSeconds / stats.blocksMined << " seconds" << endl;
+    } else {
+        cout << "Average mining time   : (no blocks mined yet)" << endl;
+    }
+    cout << "Total fees collected  : " << stats.totalFees << endl;
+    if (userCount > 0) {
+        int richest = 0;
+        for (int i = 1; i < userCount; i++) {
+            if (users[i].balance > users[richest].balance) richest = i;
+        }
+        cout << "Richest wallet        : " << users[richest].username << " (" << users[richest].balance << ")" << endl;
+    }
+    cout << "Rejected transactions : " << stats.rejectedCount << endl;
+    for (int i = 0; i < stats.rejectLogCount; i++) {
+        cout << "   - " << stats.rejectLog[i] << endl;
+    }
+    cout << "=======================================" << endl;
+}
+```[cite: 15, 16]
